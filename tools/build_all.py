@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Сборка всех DOCX-документов проекта AIGrade.
+"""Сборка PDF-документов проекта AIGrade из Markdown-исходников.
+
+Итоговым форматом документов комплекта является PDF. Промежуточный
+DOCX-макет не входит в поставку; при необходимости DOCX-версии можно
+сохранить в отдельный каталог флагом --keep-docx.
 
 Использование:
-    python tools/build_all.py [--only tz,pz,pmi,rp2,code,report] [--out DIR] [--keep-pdf]
+    python tools/build_all.py [--only tz,pz,pmi,rp2,code,report] [--out DIR]
+                              [--keep-docx] [--docx-out DIR]
 """
 from __future__ import annotations
 
@@ -27,7 +32,7 @@ TEACHER = "к.п.н., доцент ФПИн Валитова Ю.О."
 DOCS = {
     "tz": {
         "src": REPO_ROOT / "docs/02-tz.md",
-        "out": Path("Приложения/AIGrade.ТЗ-2026.docx"),
+        "out": Path("Приложения/AIGrade.ТЗ-2026.pdf"),
         "designation": "AIGrade.ТЗ-2026",
         "doc_kind": "ТЕХНИЧЕСКОЕ ЗАДАНИЕ",
         "title_lines": ["на создание автоматизированной системы",
@@ -42,7 +47,7 @@ DOCS = {
     },
     "pz": {
         "src": REPO_ROOT / "docs/03-pz.md",
-        "out": Path("Приложения/AIGrade.ПЗ-2026.docx"),
+        "out": Path("Приложения/AIGrade.ПЗ-2026.pdf"),
         "designation": "AIGrade.ПЗ-2026",
         "doc_kind": "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА",
         "title_lines": ["к автоматизированной системе",
@@ -57,7 +62,7 @@ DOCS = {
     },
     "pmi": {
         "src": REPO_ROOT / "docs/05-pmi.md",
-        "out": Path("Приложения/AIGrade.ПМИ-2026.docx"),
+        "out": Path("Приложения/AIGrade.ПМИ-2026.pdf"),
         "designation": "AIGrade.ПМИ-2026",
         "doc_kind": "ПРОГРАММА И МЕТОДИКА ИСПЫТАНИЙ",
         "title_lines": ["автоматизированной системы",
@@ -72,7 +77,7 @@ DOCS = {
     },
     "rp2": {
         "src": REPO_ROOT / "docs/06-rp2.md",
-        "out": Path("Приложения/AIGrade.РП2-2026.docx"),
+        "out": Path("Приложения/AIGrade.РП2-2026.pdf"),
         "designation": "AIGrade.РП2-2026",
         "doc_kind": "РУКОВОДСТВО ПОЛЬЗОВАТЕЛЯ",
         "title_lines": ["Часть 2. Студент"],
@@ -92,7 +97,7 @@ DOCS = {
     },
     "code": {
         "src": REPO_ROOT / "docs/04-code.md",
-        "out": Path("Приложения/AIGrade.Код-2026.docx"),
+        "out": Path("Приложения/AIGrade.Код-2026.pdf"),
         "designation": "AIGrade.Код-2026",
         "doc_kind": "ДОКУМЕНТИРОВАННЫЙ ПРОГРАММНЫЙ КОД",
         "title_lines": ["автоматизированной системы",
@@ -114,7 +119,7 @@ DOCS = {
     },
     "report": {
         "src": REPO_ROOT / "docs/07-report.md",
-        "out": Path("Отчёт_по_проекту_AIGrade.docx"),
+        "out": Path("Отчёт_по_проекту_AIGrade.pdf"),
         "designation": "",
         "doc_kind": "",
         "title_lines": ["Документационное сопровождение", "программного средства AIGrade"],
@@ -129,7 +134,7 @@ DOCS = {
 }
 
 
-def build_one(key: str, out_dir: Path, keep_pdf: bool) -> None:
+def build_one(key: str, out_dir: Path, docx_dir: Path | None) -> None:
     meta = DOCS[key]
     src = meta["src"]
     if not src.exists():
@@ -139,7 +144,6 @@ def build_one(key: str, out_dir: Path, keep_pdf: bool) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     page_map: dict[int, int] = {}
-    final_pdf = None
     for attempt in range(1, 5):
         renderer = DocRenderer(meta, src, REPO_ROOT)
         renderer.prepare()
@@ -150,8 +154,9 @@ def build_one(key: str, out_dir: Path, keep_pdf: bool) -> None:
             # финальная сборка — без служебных маркеров заголовков
             final_renderer = DocRenderer(meta, src, REPO_ROOT)
             final_renderer.prepare()
-            final_renderer.build(page_map, output_path, add_tokens=False)
-            final_pdf = docx_to_pdf(output_path, tmp)
+            final_docx = tmp / f"{key}_final.docx"
+            final_renderer.build(page_map, final_docx, add_tokens=False)
+            final_pdf = docx_to_pdf(final_docx, tmp)
             # страниц должно быть столько же, сколько в прогоне с маркерами
             token_pdf = tmp / f"{key}.pdf"
             n_final = len(pdf_pages_text(final_pdf))
@@ -160,15 +165,19 @@ def build_one(key: str, out_dir: Path, keep_pdf: bool) -> None:
                 raise RuntimeError(
                     f"[{key}] число страниц изменилось после удаления маркеров: "
                     f"{n_token} -> {n_final}")
-            print(f"[{key}] готово (итераций {attempt}), заголовков: {len(final_renderer._headings)}")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(final_pdf, output_path)
+            if docx_dir is not None:
+                docx_path = docx_dir / meta["out"].with_suffix(".docx")
+                docx_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(final_docx, docx_path)
+                print(f"[{key}] DOCX сохранён: {docx_path}")
+            print(f"[{key}] готово (итераций {attempt}), заголовков: "
+                  f"{len(final_renderer._headings)} -> {output_path}")
             break
         page_map = detected
     else:
         raise RuntimeError(f"Не удалось стабилизировать содержание для {key}")
-    if keep_pdf:
-        pdf_out = output_path.parent / "PDF"
-        pdf_out.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(final_pdf, pdf_out / (output_path.stem + ".pdf"))
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -176,15 +185,23 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", default="", help="Список ключей через запятую")
     parser.add_argument("--out", default=str(REPO_ROOT.parent / "Итоговая_работа"))
-    parser.add_argument("--keep-pdf", action="store_true")
+    parser.add_argument("--keep-docx", action="store_true",
+                        help="Дополнительно сохранить DOCX-версии в отдельный каталог")
+    parser.add_argument("--docx-out", default="",
+                        help="Каталог для DOCX при --keep-docx "
+                             "(по умолчанию <out>_DOCX)")
     args = parser.parse_args()
     keys = [k.strip() for k in args.only.split(",") if k.strip()] or list(DOCS)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    docx_dir = None
+    if args.keep_docx:
+        docx_dir = (Path(args.docx_out) if args.docx_out
+                    else out_dir.parent / f"{out_dir.name}_DOCX")
     for key in keys:
         if key not in DOCS:
             raise SystemExit(f"Неизвестный ключ: {key}")
-        build_one(key, out_dir, args.keep_pdf)
+        build_one(key, out_dir, docx_dir)
 
 
 if __name__ == "__main__":

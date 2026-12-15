@@ -867,6 +867,14 @@ class DocRenderer:
         self.render_annotation()
         self.render_toc(page_map)
         self.render_body(page_map)
+        props = self.doc.core_properties
+        props.title = self.meta.get("full_title", "")
+        props.subject = "Проектная документация AIGrade"
+        props.author = "; ".join(a.split(",")[0] for a in self.meta.get("authors", []))
+        props.last_modified_by = props.author
+        props.keywords = "AIGrade; проектная документация; Docs as Code"
+        props.comments = "Документ сформирован из Markdown-исходников AIGrade."
+        props.language = "ru-RU"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         self.doc.save(str(output_path))
 
