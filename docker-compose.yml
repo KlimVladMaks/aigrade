@@ -1,0 +1,15 @@
+services:
+  db:
+    image: postgres:16
+    container_name: lab_checker_db
+    environment:
+      POSTGRES_DB: lab_checker
+      POSTGRES_USER: lab_checker
+      POSTGRES_PASSWORD: lab_checker_password
+    ports:
+      - "5434:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

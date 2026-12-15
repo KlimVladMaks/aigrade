@@ -1,0 +1,20 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Liberation Serif, serif"}}}%%
+sequenceDiagram
+    actor S as Студент
+    participant A as API (Django)
+    participant DB as PostgreSQL
+    participant L as YandexGPT API
+    S->>A: Запуск попытки
+    A->>DB: Проверка лимита, создание попытки
+    A->>L: Генерация двух вопросов
+    L-->>A: JSON с вопросами
+    A->>DB: Сохранение вопросов
+    A-->>S: Вопросы попытки
+    S->>A: Отправка ответов
+    A->>DB: Сохранение ответов
+    A->>L: Оценка ответов
+    L-->>A: Баллы и комментарии
+    A->>DB: Сохранение оценки
+    A-->>S: Результат
+    Note over S,L: Проверка преподавателем
+    A->>DB: Фиксация итоговой оценки

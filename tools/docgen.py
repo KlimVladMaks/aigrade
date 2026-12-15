@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""Генератор DOCX из Markdown-исходников документации AIGrade.
+
+Модуль реализует ограниченный набор разметки, достаточный для документов
+проекта: заголовки, абзацы, списки, таблицы, рисунки, блоки кода, листинги
+из файлов репозитория, титульный лист, лист согласования, аннотацию,
+содержание с номерами страниц и нумерацию страниц в нижнем колонтитуле.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Iterable
+
+from docx import Document
+from docx.enum.section import WD_SECTION
+from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import (
+    WD_ALIGN_PARAGRAPH,
+    WD_LINE_SPACING,
+    WD_TAB_ALIGNMENT,
+    WD_TAB_LEADER,
+    WD_BREAK,
+)
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Pt, RGBColor
+
+BODY_FONT = "Times New Roman"
+CODE_FONT = "Courier New"
+TEXT_WIDTH_CM = 16.5
+
+STRUCTURAL_TITLES = {
+    "ВВЕДЕНИЕ",
+    "ЗАКЛЮЧЕНИЕ",
+    "СОДЕРЖАНИЕ",
+    "АННОТАЦИЯ",
+    "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ",
+    "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ",
+}
+
+
+# ---------------------------------------------------------------------------
+# Вспомогательные функции работы с XML DOCX
+# ---------------------------------------------------------------------------
+
+def _set_run_font(run, name: str = BODY_FONT, size: float | None = None,
+                  bold: bool | None = None, italic: bool | None = None,
+                  color: RGBColor | None = None) -> None:
+    run.font.name = name
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), name)
+    if size is not None:
+        run.font.size = Pt(size)
+    if bold is not None:
+        run.bold = bold
+    if italic is not None:
+        run.italic = italic
+    if color is not None:
+        run.font.color.rgb = color
+
+
+def _shade(cell, fill: str) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    tc_pr.append(shd)
+
+
+def _set_repeat_table_header(row) -> None:
+    tr_pr = row._tr.get_or_add_trPr()
+    header = OxmlElement("w:tblHeader")
+    header.set(qn("w:val"), "true")
+    tr_pr.append(header)
+
+
+def _prevent_row_split(row) -> None:
+    tr_pr = row._tr.get_or_add_trPr()
+    cant_split = OxmlElement("w:cantSplit")
+    cant_split.set(qn("w:val"), "true")
+    tr_pr.append(cant_split)
+
+
+def _set_outline_level(style, level: int) -> None:
+    ppr = style.element.get_or_add_pPr()
+    outline = ppr.find(qn("w:outlineLvl"))
+    if outline is None:
+        outline = OxmlElement("w:outlineLvl")
+        ppr.append(outline)
+    outline.set(qn("w:val"), str(level))
+
+
+def _add_page_field(paragraph) -> None:
+    fld = OxmlElement("w:fldSimple")
+    fld.set(qn("w:instr"), " PAGE ")
+    run = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    rfonts = OxmlElement("w:rFonts")
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), BODY_FONT)
+    rpr.append(rfonts)
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), "24")
+    rpr.append(sz)
+    run.append(rpr)
+    t = OxmlElement("w:t")
+    t.text = "1"
+    run.append(t)
+    fld.append(run)
+    paragraph._p.append(fld)
+
+
+def _page_break(doc) -> None:
+    p = doc.add_paragraph()
+    p.paragraph_format.first_line_indent = Cm(0)
+    p.paragraph_format.space_after = Pt(0)
+    p.add_run().add_break(WD_BREAK.PAGE)
+
+
+# ---------------------------------------------------------------------------
+# Стили
+# ---------------------------------------------------------------------------
+
+def _make_style(doc, name: str, *, font: str = BODY_FONT, size: float = 14,
+                bold: bool = False, italic: bool = False, alignment=None,
+                first_line_cm: float | None = 0.0, left_cm: float | None = 0.0,
+                space_before: float = 0, space_after: float = 0,
+                line_spacing: float = 1.5, keep_with_next: bool = False,
+                outline_level: int | None = None,
+                justify: bool = False):
+    styles = doc.styles
+    style = styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+    style.base_style = styles["Normal"]
+    style.font.name = font
+    style.font.size = Pt(size)
+    style.font.bold = bold
+    style.font.italic = italic
+    rpr = style.element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), font)
+    pf = style.paragraph_format
+    if alignment is not None:
+        pf.alignment = alignment
+    if justify:
+        pf.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    if first_line_cm is not None:
+        pf.first_line_indent = Cm(first_line_cm)
+    if left_cm is not None:
+        pf.left_indent = Cm(left_cm)
+    pf.space_before = Pt(space_before)
+    pf.space_after = Pt(space_after)
+    pf.line_spacing = line_spacing
+    pf.keep_with_next = keep_with_next
+    pf.widow_control = True
+    if outline_level is not None:
+        _set_outline_level(style, outline_level)
+    return style
+
+
+def setup_styles(doc) -> None:
+    normal = doc.styles["Normal"]
+    normal.font.name = BODY_FONT
+    normal.font.size = Pt(14)
+    rpr = normal.element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), BODY_FONT)
+    pf = normal.paragraph_format
+    pf.line_spacing = 1.5
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+    pf.first_line_indent = Cm(1.25)
+    pf.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    pf.widow_control = True
+
+    _make_style(doc, "DG_SectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=1.25, left_cm=0.0, space_before=12, space_after=6,
+                keep_with_next=True, outline_level=0)
+    _make_style(doc, "DG_SubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=1.25, left_cm=0.0, space_before=8, space_after=3,
+                keep_with_next=True, outline_level=1)
+    _make_style(doc, "DG_SubsubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=1.25, left_cm=0.0, space_before=6, space_after=3,
+                keep_with_next=True, outline_level=2)
+    _make_style(doc, "DG_Structural", bold=True, alignment=WD_ALIGN_PARAGRAPH.CENTER,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=12,
+                keep_with_next=True, outline_level=0)
+    _make_style(doc, "DG_Caption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=0.0, left_cm=0.0, space_before=6, space_after=3,
+                keep_with_next=True)
+    _make_style(doc, "DG_FigureCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.CENTER,
+                first_line_cm=0.0, left_cm=0.0, space_before=3, space_after=9,
+                keep_with_next=False)
+    _make_style(doc, "DG_ListingCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=0.0, left_cm=0.0, space_before=6, space_after=2,
+                keep_with_next=True)
+    _make_style(doc, "DG_List", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
+                first_line_cm=-0.5, left_cm=1.75, space_before=0, space_after=0)
+    _make_style(doc, "DG_TableText", size=10, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                line_spacing=1.0)
+    _make_style(doc, "DG_TableHeader", size=10, bold=True,
+                alignment=WD_ALIGN_PARAGRAPH.CENTER, first_line_cm=0.0, left_cm=0.0,
+                space_before=0, space_after=0, line_spacing=1.0)
+    _make_style(doc, "DG_Code", font=CODE_FONT, size=9,
+                alignment=WD_ALIGN_PARAGRAPH.LEFT, first_line_cm=0.0, left_cm=0.0,
+                space_before=0, space_after=0, line_spacing=1.0)
+    _make_style(doc, "DG_TOC", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                line_spacing=1.15)
+    _make_style(doc, "DG_Center", alignment=WD_ALIGN_PARAGRAPH.CENTER,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                line_spacing=1.15)
+    _make_style(doc, "DG_Title", bold=True, alignment=WD_ALIGN_PARAGRAPH.CENTER,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                line_spacing=1.15)
+    _make_style(doc, "DG_ApprovalText", alignment=WD_ALIGN_PARAGRAPH.LEFT,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=6,
+                line_spacing=1.15)
+
+
+# ---------------------------------------------------------------------------
+# Инлайн-разметка
+# ---------------------------------------------------------------------------
+
+def _clean_inline_text(text: str) -> str:
+    # убираем распространённые экранирования Markdown, оставшиеся от DOCX->MD
+    return re.sub(r"\\([\\`*_{}\[\]()#+\-.!–—=])", r"\1", text)
+
+
+def add_inline(paragraph, text: str, *, base_font: str = BODY_FONT,
+               base_size: float = 14, base_bold: bool = False) -> None:
+    text = _clean_inline_text(text)
+    pos = 0
+    while pos < len(text):
+        tick = text.find("`", pos)
+        bold = text.find("**", pos)
+        candidates = [x for x in (tick, bold) if x != -1]
+        marker = min(candidates) if candidates else -1
+        if marker == -1:
+            if pos < len(text):
+                run = paragraph.add_run(text[pos:])
+                _set_run_font(run, base_font, base_size, base_bold)
+            break
+        if marker > pos:
+            run = paragraph.add_run(text[pos:marker])
+            _set_run_font(run, base_font, base_size, base_bold)
+        if marker == tick:
+            end = text.find("`", tick + 1)
+            if end == -1:
+                run = paragraph.add_run(text[tick:])
+                _set_run_font(run, base_font, base_size, base_bold)
+                break
+            code = text[tick + 1:end]
+            run = paragraph.add_run(code)
+            _set_run_font(run, CODE_FONT, max(base_size - 2, 8), base_bold)
+            pos = end + 1
+        else:
+            end = text.find("**", bold + 2)
+            if end == -1:
+                run = paragraph.add_run(text[bold:])
+                _set_run_font(run, base_font, base_size, base_bold)
+                break
+            add_inline(paragraph, text[bold + 2:end], base_font=base_font,
+                       base_size=base_size, base_bold=True)
+            pos = end + 2
+
+
+def _plain_text(text: str) -> str:
+    text = _clean_inline_text(text)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = text.replace("**", "")
+    return text.strip()
+
+
+
+def _add_heading_token(paragraph, idx: int) -> None:
+    run = paragraph.add_run(f"H{idx:04d}")
+    _set_run_font(run, BODY_FONT, 1, color=RGBColor(0xFF, 0xFF, 0xFF))
+
+# ---------------------------------------------------------------------------
+# Разбор Markdown в блоки
+# ---------------------------------------------------------------------------
+
+class Block:
+    def __init__(self, kind: str, **kwargs):
+        self.kind = kind
+        self.__dict__.update(kwargs)
+
+
+def _split_table_row(line: str) -> list[str]:
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|"):
+        line = line[:-1]
+    return [cell.strip() for cell in line.split("|")]
+
+
+def _is_separator_row(line: str) -> bool:
+    cells = _split_table_row(line)
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in cells)
+
+
+def parse_markdown(text: str, source_dir: Path, repo_root: Path) -> list[Block]:
+    lines = text.splitlines()
+    blocks: list[Block] = []
+    i = 0
+    pending_caption: str | None = None
+    listing_counter = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        # Блок кода ```
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip()
+            code_lines = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i].rstrip("\n"))
+                i += 1
+            i += 1
+            blocks.append(Block("code", lines=code_lines, lang=lang, numbered=False,
+                                caption=None))
+            pending_caption = None
+            continue
+
+        # Директива включения листинга из файла
+        m = re.fullmatch(r"\{\{LISTING:([^}]+)\}\}", stripped)
+        if m:
+            rel_path = m.group(1).strip()
+            file_path = (repo_root / rel_path).resolve()
+            if not file_path.exists():
+                raise FileNotFoundError(f"Не найден файл листинга: {rel_path}")
+            code_lines = file_path.read_text(encoding="utf-8").splitlines()
+            listing_counter += 1
+            blocks.append(Block("code", lines=code_lines, lang=file_path.suffix.lstrip("."),
+                                numbered=True,
+                                caption=f"Листинг {listing_counter} – {rel_path}"))
+            pending_caption = None
+            i += 1
+            continue
+
+        if stripped == "{{PAGEBREAK}}":
+            blocks.append(Block("pagebreak"))
+            i += 1
+            continue
+
+        # Заголовок
+        m = re.match(r"^(#{1,4})\s+(.*)$", line)
+        if m:
+            level = len(m.group(1))
+            title = m.group(2).strip()
+            title = re.sub(r"\s+\{#[^}]*\}\s*$", "", title)
+            title = title.replace("**", "").strip()
+            blocks.append(Block("heading", level=level, text=title))
+            pending_caption = None
+            i += 1
+            continue
+
+        # Подпись таблицы
+        if re.match(r"^Таблица\s+\d+\s*[–—-]", stripped):
+            pending_caption = stripped
+            i += 1
+            continue
+
+        # Таблица
+        if stripped.startswith("|"):
+            table_lines = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                table_lines.append(lines[i].strip())
+                i += 1
+            if len(table_lines) >= 2 and _is_separator_row(table_lines[1]):
+                header = _split_table_row(table_lines[0])
+                rows = [_split_table_row(x) for x in table_lines[2:]]
+            else:
+                header = _split_table_row(table_lines[0])
+                rows = [_split_table_row(x) for x in table_lines[1:]]
+            blocks.append(Block("table", header=header, rows=rows,
+                                caption=pending_caption))
+            pending_caption = None
+            continue
+
+        # Рисунок
+        m = re.match(r"^!\[(.*?)\]\((.*?)\)\s*$", stripped)
+        if m:
+            alt, src = m.group(1).strip(), m.group(2).strip()
+            image_path = (source_dir / src).resolve()
+            if not image_path.exists():
+                image_path = (repo_root / src).resolve()
+            caption = alt
+            if caption and not re.match(r"^Рисунок\s+\d+", caption):
+                caption = caption  # будет отформатировано вызывающим кодом
+            blocks.append(Block("image", path=image_path, caption=caption))
+            pending_caption = None
+            i += 1
+            continue
+
+        # Список
+        if re.match(r"^[-–—]\s+", stripped) or re.match(r"^\d+\)\s+", stripped):
+            items = []
+            while i < len(lines) and (re.match(r"^[-–—]\s+", lines[i].strip()) or
+                                      re.match(r"^\d+\)\s+", lines[i].strip())):
+                items.append(lines[i].strip())
+                i += 1
+            blocks.append(Block("list", items=items))
+            pending_caption = None
+            continue
+
+        # Обычный абзац: собираем до пустой строки или начала другого блока
+        para_lines = [stripped]
+        i += 1
+        while i < len(lines):
+            nxt = lines[i]
+            ns = nxt.strip()
+            if not ns:
+                break
+            if (ns.startswith("#") or ns.startswith("```") or ns.startswith("|")
+                    or ns.startswith("![") or ns == "{{PAGEBREAK}}"
+                    or ns.startswith("{{LISTING:")
+                    or re.match(r"^Таблица\s+\d+\s*[–—-]", ns)
+                    or re.match(r"^[-–—]\s+", ns) or re.match(r"^\d+\)\s+", ns)):
+                break
+            para_lines.append(ns)
+            i += 1
+        blocks.append(Block("paragraph", text=" ".join(para_lines)))
+        pending_caption = None
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# Рендер документа
+# ---------------------------------------------------------------------------
+
+class DocRenderer:
+    def __init__(self, meta: dict, source_path: Path, repo_root: Path):
+        self.meta = meta
+        self.source_path = source_path
+        self.repo_root = repo_root
+        self.doc = Document()
+        self._setup_page()
+        setup_styles(self.doc)
+        self._headings: list[dict] = []
+        self._blocks: list[Block] = []
+        self.add_tokens = True
+
+    def _setup_page(self) -> None:
+        sec = self.doc.sections[0]
+        sec.page_width = Cm(21.0)
+        sec.page_height = Cm(29.7)
+        sec.left_margin = Cm(3.0)
+        sec.right_margin = Cm(1.5)
+        sec.top_margin = Cm(2.0)
+        sec.bottom_margin = Cm(2.0)
+        sec.header_distance = Cm(1.0)
+        sec.footer_distance = Cm(1.25)
+
+    # -- титульный лист -----------------------------------------------------
+
+    def _p(self, text: str = "", *, style: str = "DG_Center", bold: bool = False,
+           size: float = 14, space_before: float = 0, space_after: float = 0):
+        p = self.doc.add_paragraph(style=style)
+        p.paragraph_format.space_before = Pt(space_before)
+        p.paragraph_format.space_after = Pt(space_after)
+        if text:
+            run = p.add_run(text)
+            _set_run_font(run, BODY_FONT, size, bold)
+        return p
+
+    def render_title_page(self) -> None:
+        m = self.meta
+        self._p("УНИВЕРСИТЕТ ИТМО", bold=True, size=16)
+        self._p("Факультет прикладной информатики", size=14)
+        self._p("Направление подготовки 09.03.03 Прикладная информатика", size=14)
+        self._p("Образовательная программа «Мобильные и сетевые технологии»", size=14)
+        self._p("Дисциплина «Проектная документация»", size=14)
+        self._p("", space_before=70)
+
+        if m.get("report"):
+            self._p("ОТЧЁТ ПО ПРОЕКТУ", bold=True, size=18)
+            self._p("", space_before=10)
+            for line in m["title_lines"]:
+                self._p(line, bold=True, size=16)
+        else:
+            self._p(m["doc_kind"], bold=True, size=18)
+            self._p("", space_before=6)
+            self._p(m["designation"], bold=True, size=16)
+            self._p("", space_before=6)
+            for line in m["title_lines"]:
+                self._p(line, bold=True, size=14)
+
+        self._p("", space_before=50)
+        self._p("Разработали:", bold=True, size=14)
+        for author in m["authors"]:
+            self._p(author, size=14)
+        self._p("", space_before=20)
+        self._p("Проверил:", bold=True, size=14)
+        self._p(m["teacher"], size=14)
+        self._p("", space_before=40)
+        self._p("Санкт-Петербург", size=14)
+        self._p("2026", size=14)
+
+    def render_approval_sheet(self) -> None:
+        m = self.meta
+        _page_break(self.doc)
+        self._p("ЛИСТ СОГЛАСОВАНИЯ", bold=True, size=16, space_after=18)
+        p = self.doc.add_paragraph(style="DG_ApprovalText")
+        add_inline(p, f"Документ: {m['designation']}", base_size=14)
+        p = self.doc.add_paragraph(style="DG_ApprovalText")
+        add_inline(p, f"Наименование: {m['full_title']}", base_size=14)
+        p = self.doc.add_paragraph(style="DG_ApprovalText")
+        add_inline(p, "Редакция: 1.0 от 15.12.2026", base_size=14)
+
+        rows = [
+            ("Разработали", "Фёдоров Даниил, ПроектДок 1.3"),
+            ("", "Клименко Богдан, ПроектДок 1.3"),
+            ("", "Клименков Владислав, ПроектДок 1.1"),
+            ("Проверил", "к.п.н., доцент ФПИн Валитова Ю.О."),
+            ("Согласовано", "к.п.н., доцент ФПИн Валитова Ю.О."),
+        ]
+        table = self.doc.add_table(rows=1, cols=4)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        hdr = table.rows[0].cells
+        for idx, text in enumerate(("Роль", "Должность, ФИО", "Подпись", "Дата")):
+            hdr[idx].text = ""
+            p = hdr[idx].paragraphs[0]
+            p.style = self.doc.styles["DG_TableHeader"]
+            run = p.add_run(text)
+            _set_run_font(run, BODY_FONT, 10, True)
+            _shade(hdr[idx], "D9E2F3")
+        _set_repeat_table_header(table.rows[0])
+        for role, person in rows:
+            cells = table.add_row().cells
+            for idx, val in enumerate((role, person, "", "15.12.2026")):
+                cells[idx].text = ""
+                p = cells[idx].paragraphs[0]
+                p.style = self.doc.styles["DG_TableText"]
+                run = p.add_run(val)
+                _set_run_font(run, BODY_FONT, 10)
+        self._set_table_widths(table, [2.8, 9.2, 2.3, 2.2])
+        p = self.doc.add_paragraph(style="DG_ApprovalText")
+        p.paragraph_format.space_before = Pt(18)
+        add_inline(p, "Лист согласования оформлен в соответствии с требованиями "
+                      "ГОСТ 19.104-78 к титульной части программных документов.",
+                   base_size=12)
+
+    def _set_table_widths(self, table, widths_cm: list[float]) -> None:
+        table.autofit = False
+        # обновляем сетку таблицы (tblGrid) и ширину каждой ячейки
+        for idx, width in enumerate(widths_cm):
+            if idx < len(table.columns):
+                table.columns[idx].width = Cm(width)
+        for row in table.rows:
+            for idx, width in enumerate(widths_cm):
+                if idx < len(row.cells):
+                    row.cells[idx].width = Cm(width)
+        # фиксируем ширину на уровне таблицы
+        tbl_pr = table._tbl.tblPr
+        tbl_w = tbl_pr.find(qn("w:tblW"))
+        if tbl_w is None:
+            tbl_w = OxmlElement("w:tblW")
+            tbl_pr.append(tbl_w)
+        tbl_w.set(qn("w:type"), "dxa")
+        tbl_w.set(qn("w:w"), str(int(sum(widths_cm) * 567)))
+        # фиксированная раскладка и небольшие внутренние поля ячеек
+        layout = tbl_pr.find(qn("w:tblLayout"))
+        if layout is None:
+            layout = OxmlElement("w:tblLayout")
+            tbl_pr.append(layout)
+        layout.set(qn("w:type"), "fixed")
+        cell_mar = tbl_pr.find(qn("w:tblCellMar"))
+        if cell_mar is not None:
+            tbl_pr.remove(cell_mar)
+        cell_mar = OxmlElement("w:tblCellMar")
+        for side, twips in (("top", 20), ("left", 60), ("bottom", 20), ("right", 60)):
+            el = OxmlElement(f"w:{side}")
+            el.set(qn("w:w"), str(twips))
+            el.set(qn("w:type"), "dxa")
+            cell_mar.append(el)
+        tbl_pr.append(cell_mar)
+
+    # -- разбор исходника ----------------------------------------------------
+
+    def prepare(self) -> None:
+        source_text = self.source_path.read_text(encoding="utf-8")
+        self._blocks = parse_markdown(source_text, self.source_path.parent, self.repo_root)
+        heading_index = 0
+        for blk in self._blocks:
+            if blk.kind == "heading":
+                blk.heading_index = heading_index
+                self._headings.append({
+                    "index": heading_index,
+                    "level": blk.level,
+                    "text": blk.text,
+                    "plain": _plain_text(blk.text),
+                })
+                heading_index += 1
+
+    # -- аннотация / содержание ---------------------------------------------
+
+    def render_annotation(self) -> None:
+        annotation = self.meta.get("annotation")
+        if not annotation:
+            return
+        self._p("АННОТАЦИЯ", style="DG_Structural", bold=True, size=14, space_after=12)
+        for para in annotation.strip().split("\n\n"):
+            p = self.doc.add_paragraph(style="Normal")
+            add_inline(p, para.strip(), base_size=14)
+        _page_break(self.doc)
+
+    def render_toc(self, page_map: dict[int, int]) -> None:
+        self._p("СОДЕРЖАНИЕ", style="DG_Structural", bold=True, size=14, space_after=12)
+        for h in self._headings:
+            p = self.doc.add_paragraph(style="DG_TOC")
+            pf = p.paragraph_format
+            pf.left_indent = Cm(max(0, (h["level"] - 1)) * 0.5)
+            pf.first_line_indent = Cm(0)
+            pf.tab_stops.add_tab_stop(Cm(TEXT_WIDTH_CM), WD_TAB_ALIGNMENT.RIGHT,
+                                      WD_TAB_LEADER.DOTS)
+            page = str(page_map.get(h["index"], 0))
+            # текст + табуляция + номер страницы
+            run = p.add_run(f"{h['plain']}\t{page}")
+            _set_run_font(run, BODY_FONT, 14)
+        _page_break(self.doc)
+
+    # -- тело ----------------------------------------------------------------
+
+    def _maybe_token(self, paragraph, idx: int) -> None:
+        if self.add_tokens:
+            _add_heading_token(paragraph, idx)
+
+    def _add_heading(self, blk: Block) -> None:
+        text = blk.text
+        level = blk.level
+        m_app = re.match(r"^Приложение\s+([А-ЯA-Z0-9]+)\.\s*(.*)$", text)
+        if m_app:
+            letter, rest = m_app.group(1), m_app.group(2)
+            # приложение начинается с новой страницы
+            if self._body_started:
+                _page_break(self.doc)
+            self._body_started = True
+            p = self.doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            p.paragraph_format.first_line_indent = Cm(0)
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(6)
+            self._maybe_token(p, blk.heading_index)
+            run = p.add_run(f"ПРИЛОЖЕНИЕ {letter}")
+            _set_run_font(run, BODY_FONT, 14, False)
+            p2 = self.doc.add_paragraph(style="DG_Structural")
+            p2.paragraph_format.space_after = Pt(12)
+            run2 = p2.add_run(rest.upper())
+            _set_run_font(run2, BODY_FONT, 14, True)
+            return
+
+        if level == 1:
+            if self._body_started:
+                _page_break(self.doc)
+            self._body_started = True
+            plain = _plain_text(text)
+            if plain.upper() in STRUCTURAL_TITLES or plain.isupper():
+                p = self.doc.add_paragraph(style="DG_Structural")
+                self._maybe_token(p, blk.heading_index)
+                run = p.add_run(plain.upper())
+                _set_run_font(run, BODY_FONT, 14, True)
+            else:
+                p = self.doc.add_paragraph(style="DG_SectionHeading")
+                self._maybe_token(p, blk.heading_index)
+                add_inline(p, text, base_size=14, base_bold=True)
+        elif level == 2:
+            self._body_started = True
+            p = self.doc.add_paragraph(style="DG_SubsectionHeading")
+            self._maybe_token(p, blk.heading_index)
+            add_inline(p, text, base_size=14, base_bold=True)
+        elif level == 3:
+            self._body_started = True
+            p = self.doc.add_paragraph(style="DG_SubsubsectionHeading")
+            self._maybe_token(p, blk.heading_index)
+            add_inline(p, text, base_size=14, base_bold=True)
+        else:
+            self._body_started = True
+            p = self.doc.add_paragraph(style="DG_SubsubsectionHeading")
+            self._maybe_token(p, blk.heading_index)
+            add_inline(p, text, base_size=14, base_bold=True)
+
+    def _add_paragraph(self, text: str) -> None:
+        self._body_started = True
+        p = self.doc.add_paragraph(style="Normal")
+        add_inline(p, text, base_size=14)
+
+    def _add_list(self, items: Iterable[str]) -> None:
+        self._body_started = True
+        for item in items:
+            p = self.doc.add_paragraph(style="DG_List")
+            add_inline(p, item, base_size=14)
+
+    def _add_caption(self, caption: str) -> None:
+        self._body_started = True
+        p = self.doc.add_paragraph(style="DG_Caption")
+        add_inline(p, caption, base_size=14)
+
+    def _add_table(self, header: list[str], rows: list[list[str]], caption: str | None) -> None:
+        self._body_started = True
+        if caption:
+            self._add_caption(caption)
+        ncols = len(header)
+        table = self.doc.add_table(rows=1, cols=ncols)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        hdr = table.rows[0].cells
+        for idx in range(ncols):
+            hdr[idx].text = ""
+            p = hdr[idx].paragraphs[0]
+            p.style = self.doc.styles["DG_TableHeader"]
+            add_inline(p, header[idx], base_size=10, base_bold=True)
+            _shade(hdr[idx], "D9E2F3")
+        _set_repeat_table_header(table.rows[0])
+        _prevent_row_split(table.rows[0])
+        for row in rows:
+            cells = table.add_row().cells
+            _prevent_row_split(table.rows[-1])
+            for idx in range(ncols):
+                val = row[idx] if idx < len(row) else ""
+                cells[idx].text = ""
+                p = cells[idx].paragraphs[0]
+                p.style = self.doc.styles["DG_TableText"]
+                add_inline(p, val, base_size=10)
+        # ширины столбцов: минимальная ширина по самому длинному слову,
+        # оставшееся место распределяется пропорционально объёму текста
+        def longest_token(value: str) -> int:
+            tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", _plain_text(value))
+            return max((len(t) for t in tokens), default=0)
+
+        max_lens = []
+        max_tokens = []
+        for idx in range(ncols):
+            vals = [header[idx]]
+            for row in rows:
+                if idx < len(row):
+                    vals.append(row[idx])
+            max_lens.append(max(len(_plain_text(v)) for v in vals))
+            max_tokens.append(max(longest_token(v) for v in vals))
+        mins = [max(0.8, tok * 0.21 + 0.35) for tok in max_tokens]
+        if sum(mins) >= TEXT_WIDTH_CM:
+            factor = TEXT_WIDTH_CM / sum(mins)
+            widths = [w * factor for w in mins]
+        else:
+            extra = TEXT_WIDTH_CM - sum(mins)
+            weights = [max(1, x) for x in max_lens]
+            total_weight = sum(weights) or 1
+            widths = [m + extra * w / total_weight for m, w in zip(mins, weights)]
+        self._set_table_widths(table, widths)
+        # небольшой отступ после таблицы
+        p = self.doc.add_paragraph(style="DG_TableText")
+        p.paragraph_format.space_after = Pt(0)
+
+    def _add_image(self, path: Path, caption: str) -> None:
+        self._body_started = True
+        p = self.doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.first_line_indent = Cm(0)
+        p.paragraph_format.space_before = Pt(6)
+        p.paragraph_format.space_after = Pt(3)
+        p.paragraph_format.keep_with_next = True
+        run = p.add_run()
+        # ширина по умолчанию — 16 см; высоту ограничиваем 21,5 см
+        width_cm = 16.0
+        try:
+            from PIL import Image  # для определения пропорций
+            with Image.open(path) as im:
+                w, h = im.size
+            if h and w and (h / w) * width_cm > 21.5:
+                width_cm = 21.5 * w / h
+        except Exception:
+            pass
+        run.add_picture(str(path), width=Cm(width_cm))
+        if caption:
+            cap = self.doc.add_paragraph(style="DG_FigureCaption")
+            add_inline(cap, caption, base_size=12)
+
+    def _add_code(self, lines: list[str], numbered: bool, caption: str | None) -> None:
+        self._body_started = True
+        if caption:
+            p = self.doc.add_paragraph(style="DG_ListingCaption")
+            add_inline(p, caption, base_size=12)
+        for idx, line in enumerate(lines, start=1):
+            if line == "":
+                line = " "
+            text = f"{idx:4d}  {line}" if numbered else line
+            p = self.doc.add_paragraph(style="DG_Code")
+            run = p.add_run(text.expandtabs(4))
+            _set_run_font(run, CODE_FONT, 9)
+
+    def render_body(self, page_map: dict[int, int]) -> None:
+        self._body_started = False
+        for blk in self._blocks:
+            if blk.kind == "heading":
+                self._add_heading(blk)
+            elif blk.kind == "paragraph":
+                self._add_paragraph(blk.text)
+            elif blk.kind == "list":
+                self._add_list(blk.items)
+            elif blk.kind == "table":
+                self._add_table(blk.header, blk.rows, blk.caption)
+            elif blk.kind == "image":
+                self._add_image(blk.path, blk.caption)
+            elif blk.kind == "code":
+                self._add_code(blk.lines, blk.numbered, blk.caption)
+            elif blk.kind == "pagebreak":
+                _page_break(self.doc)
+
+    # -- служебные части -----------------------------------------------------
+
+    def _start_body_section(self) -> None:
+        sec = self.doc.add_section(WD_SECTION.NEW_PAGE)
+        # новая секция: номер страницы внизу по центру, только для тела
+        sec.footer.is_linked_to_previous = False
+        footer = sec.footer
+        p = footer.paragraphs[0]
+        p.style = self.doc.styles["Normal"]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.first_line_indent = Cm(0)
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        _add_page_field(p)
+
+    def _add_body_marker(self) -> None:
+        p = self.doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.first_line_indent = Cm(0)
+        p.paragraph_format.line_spacing = 1.0
+        run = p.add_run("BODYSTARTMARKER")
+        _set_run_font(run, BODY_FONT, 1, color=RGBColor(0xFF, 0xFF, 0xFF))
+
+    def build(self, page_map: dict[int, int], output_path: Path,
+              add_tokens: bool = True) -> None:
+        self.add_tokens = add_tokens
+        self.render_title_page()
+        if not self.meta.get("report"):
+            if self.meta.get("approval", True):
+                self.render_approval_sheet()
+        self._start_body_section()
+        self.render_annotation()
+        self.render_toc(page_map)
+        self.render_body(page_map)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        self.doc.save(str(output_path))
+
+
+# ---------------------------------------------------------------------------
+# Постраничное определение заголовков
+# ---------------------------------------------------------------------------
+
+def docx_to_pdf(docx_path: Path, out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile = Path(tempfile.gettempdir()) / "lo_profile_aigrade_docs"
+    cmd = [
+        "soffice", "--headless",
+        f"-env:UserInstallation=file://{profile}",
+        "--convert-to", "pdf",
+        "--outdir", str(out_dir),
+        str(docx_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        raise RuntimeError(f"LibreOffice не смог конвертировать {docx_path}: {res.stderr}")
+    pdf_path = out_dir / (docx_path.stem + ".pdf")
+    if not pdf_path.exists():
+        raise RuntimeError(f"PDF не был создан: {pdf_path}")
+    return pdf_path
+
+
+def pdf_pages_text(pdf_path: Path) -> list[str]:
+    res = subprocess.run(
+        ["pdftotext", "-enc", "UTF-8", str(pdf_path), "-"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"pdftotext: {res.stderr}")
+    pages = res.stdout.split("\f")
+    if pages and not pages[-1].strip():
+        pages = pages[:-1]
+    return pages
+
+
+def _norm(text: str) -> str:
+    text = text.replace("\u00a0", " ").replace("\u2009", " ")
+    text = text.replace("ё", "е").replace("Ё", "Е")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip().casefold()
+
+
+def detect_heading_pages(pdf_path: Path, headings: list[dict]) -> dict[int, int]:
+    pages = pdf_pages_text(pdf_path)
+    norm_pages = [_norm(p) for p in pages]
+    page_map: dict[int, int] = {}
+    for h in headings:
+        token = f"h{h['index']:04d}"
+        found = None
+        for idx in range(len(norm_pages)):
+            if token in norm_pages[idx]:
+                found = idx
+                break
+        if found is None:
+            raise RuntimeError(f"Не удалось определить страницу заголовка: {h['plain']!r}")
+        page_map[h["index"]] = found + 1
+    return page_map
+
+def convert_and_read_pages(docx_path: Path, headings: list[dict],
+                           tmp_dir: Path) -> dict[int, int]:
+    pdf_path = docx_to_pdf(docx_path, tmp_dir)
+    return detect_heading_pages(pdf_path, headings)
