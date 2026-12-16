@@ -68,15 +68,6 @@ def _set_run_font(run, name: str = BODY_FONT, size: float | None = None,
         run.font.color.rgb = color
 
 
-def _shade(cell, fill: str) -> None:
-    tc_pr = cell._tc.get_or_add_tcPr()
-    shd = OxmlElement("w:shd")
-    shd.set(qn("w:val"), "clear")
-    shd.set(qn("w:color"), "auto")
-    shd.set(qn("w:fill"), fill)
-    tc_pr.append(shd)
-
-
 def _set_repeat_table_header(row) -> None:
     tr_pr = row._tr.get_or_add_trPr()
     header = OxmlElement("w:tblHeader")
@@ -191,25 +182,25 @@ def setup_styles(doc) -> None:
     pf.widow_control = True
 
     _make_style(doc, "DG_SectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=1.25, left_cm=0.0, space_before=12, space_after=6,
+                first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=0)
     _make_style(doc, "DG_SubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=1.25, left_cm=0.0, space_before=8, space_after=3,
+                first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=1)
     _make_style(doc, "DG_SubsubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=1.25, left_cm=0.0, space_before=6, space_after=3,
+                first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=2)
     _make_style(doc, "DG_Structural", bold=True, alignment=WD_ALIGN_PARAGRAPH.CENTER,
-                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=12,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=0)
     _make_style(doc, "DG_Caption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=0.0, left_cm=0.0, space_before=6, space_after=3,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True)
     _make_style(doc, "DG_FigureCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.CENTER,
-                first_line_cm=0.0, left_cm=0.0, space_before=3, space_after=9,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=False)
     _make_style(doc, "DG_ListingCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=0.0, left_cm=0.0, space_before=6, space_after=2,
+                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True)
     _make_style(doc, "DG_List", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
                 first_line_cm=-0.5, left_cm=1.75, space_before=0, space_after=0)
@@ -518,14 +509,36 @@ class DocRenderer:
         self._p("", space_before=20)
         self._p("Проверил:", bold=True, size=14)
         self._p(m["teacher"], size=14)
-        self._p("", space_before=40)
-        self._p("Санкт-Петербург", size=14)
-        self._p("2026", size=14)
+        self._add_title_place()
+
+    def _add_title_place(self) -> None:
+        """Размещает город и год у нижней границы полей титульного листа."""
+        p = self._p("", style="DG_Center")
+        run = p.add_run("Санкт-Петербург")
+        _set_run_font(run, BODY_FONT, 14)
+        run.add_break()
+        run.add_text("2026")
+        _set_run_font(run, BODY_FONT, 14)
+        frame = OxmlElement("w:framePr")
+        for attr, value in (
+            ("w:wrap", "none"),
+            ("w:vAnchor", "margin"),
+            ("w:hAnchor", "margin"),
+            ("w:xAlign", "center"),
+            ("w:yAlign", "bottom"),
+        ):
+            frame.set(qn(attr), value)
+        ppr = p._p.get_or_add_pPr()
+        pstyle = ppr.find(qn("w:pStyle"))
+        if pstyle is not None:
+            pstyle.addnext(frame)
+        else:
+            ppr.insert(0, frame)
 
     def render_approval_sheet(self) -> None:
         m = self.meta
         _page_break(self.doc)
-        self._p("ЛИСТ СОГЛАСОВАНИЯ", bold=True, size=16, space_after=18)
+        self._p("ЛИСТ СОГЛАСОВАНИЯ", style="DG_Structural", bold=True, size=16)
         p = self.doc.add_paragraph(style="DG_ApprovalText")
         add_inline(p, f"Документ: {m['designation']}", base_size=14)
         p = self.doc.add_paragraph(style="DG_ApprovalText")
@@ -550,7 +563,6 @@ class DocRenderer:
             p.style = self.doc.styles["DG_TableHeader"]
             run = p.add_run(text)
             _set_run_font(run, BODY_FONT, 10, True)
-            _shade(hdr[idx], "D9E2F3")
         _set_repeat_table_header(table.rows[0])
         for role, person in rows:
             cells = table.add_row().cells
@@ -625,14 +637,14 @@ class DocRenderer:
         annotation = self.meta.get("annotation")
         if not annotation:
             return
-        self._p("АННОТАЦИЯ", style="DG_Structural", bold=True, size=14, space_after=12)
+        self._p("АННОТАЦИЯ", style="DG_Structural", bold=True, size=14)
         for para in annotation.strip().split("\n\n"):
             p = self.doc.add_paragraph(style="Normal")
             add_inline(p, para.strip(), base_size=14)
         _page_break(self.doc)
 
     def render_toc(self, page_map: dict[int, int]) -> None:
-        self._p("СОДЕРЖАНИЕ", style="DG_Structural", bold=True, size=14, space_after=12)
+        self._p("СОДЕРЖАНИЕ", style="DG_Structural", bold=True, size=14)
         for h in self._headings:
             p = self.doc.add_paragraph(style="DG_TOC")
             pf = p.paragraph_format
@@ -666,12 +678,11 @@ class DocRenderer:
             p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
             p.paragraph_format.first_line_indent = Cm(0)
             p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(6)
+            p.paragraph_format.space_after = Pt(0)
             self._maybe_token(p, blk.heading_index)
             run = p.add_run(f"ПРИЛОЖЕНИЕ {letter}")
             _set_run_font(run, BODY_FONT, 14, False)
             p2 = self.doc.add_paragraph(style="DG_Structural")
-            p2.paragraph_format.space_after = Pt(12)
             run2 = p2.add_run(rest.upper())
             _set_run_font(run2, BODY_FONT, 14, True)
             return
@@ -736,7 +747,6 @@ class DocRenderer:
             p = hdr[idx].paragraphs[0]
             p.style = self.doc.styles["DG_TableHeader"]
             add_inline(p, header[idx], base_size=10, base_bold=True)
-            _shade(hdr[idx], "D9E2F3")
         _set_repeat_table_header(table.rows[0])
         _prevent_row_split(table.rows[0])
         for row in rows:
@@ -782,8 +792,8 @@ class DocRenderer:
         p = self.doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p.paragraph_format.first_line_indent = Cm(0)
-        p.paragraph_format.space_before = Pt(6)
-        p.paragraph_format.space_after = Pt(3)
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
         p.paragraph_format.keep_with_next = True
         run = p.add_run()
         # ширина по умолчанию — 16 см; высоту ограничиваем 21,5 см
