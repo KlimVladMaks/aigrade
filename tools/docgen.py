@@ -196,14 +196,14 @@ def setup_styles(doc) -> None:
     _make_style(doc, "DG_Caption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True)
-    _make_style(doc, "DG_FigureCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.CENTER,
+    _make_style(doc, "DG_FigureCaption", size=14, alignment=WD_ALIGN_PARAGRAPH.CENTER,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=False)
-    _make_style(doc, "DG_ListingCaption", size=12, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+    _make_style(doc, "DG_ListingCaption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True)
     _make_style(doc, "DG_List", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
-                first_line_cm=-0.5, left_cm=1.75, space_before=0, space_after=0)
+                first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0)
     _make_style(doc, "DG_TableText", size=10, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 line_spacing=1.0)
@@ -809,13 +809,13 @@ class DocRenderer:
         run.add_picture(str(path), width=Cm(width_cm))
         if caption:
             cap = self.doc.add_paragraph(style="DG_FigureCaption")
-            add_inline(cap, caption, base_size=12)
+            add_inline(cap, caption, base_size=14)
 
     def _add_code(self, lines: list[str], numbered: bool, caption: str | None) -> None:
         self._body_started = True
         if caption:
             p = self.doc.add_paragraph(style="DG_ListingCaption")
-            add_inline(p, caption, base_size=12)
+            add_inline(p, caption, base_size=14)
         for idx, line in enumerate(lines, start=1):
             if line == "":
                 line = " "
