@@ -17,7 +17,7 @@ from typing import Iterable
 from docx import Document
 from docx.enum.section import WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
-from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.text import (
     WD_ALIGN_PARAGRAPH,
     WD_LINE_SPACING,
@@ -101,7 +101,7 @@ def _add_page_field(paragraph) -> None:
         rfonts.set(qn(attr), BODY_FONT)
     rpr.append(rfonts)
     sz = OxmlElement("w:sz")
-    sz.set(qn("w:val"), "24")
+    sz.set(qn("w:val"), "28")
     rpr.append(sz)
     run.append(rpr)
     t = OxmlElement("w:t")
@@ -187,7 +187,7 @@ def setup_styles(doc) -> None:
     _make_style(doc, "DG_SubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=1)
-    _make_style(doc, "DG_SubsubsectionHeading", bold=True, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+    _make_style(doc, "DG_SubsubsectionHeading", bold=False, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=2)
     _make_style(doc, "DG_Structural", bold=True, alignment=WD_ALIGN_PARAGRAPH.CENTER,
@@ -204,10 +204,10 @@ def setup_styles(doc) -> None:
                 keep_with_next=True)
     _make_style(doc, "DG_List", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
                 first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0)
-    _make_style(doc, "DG_TableText", size=10, alignment=WD_ALIGN_PARAGRAPH.LEFT,
+    _make_style(doc, "DG_TableText", size=11, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 line_spacing=1.0)
-    _make_style(doc, "DG_TableHeader", size=10, bold=True,
+    _make_style(doc, "DG_TableHeader", size=11, bold=True,
                 alignment=WD_ALIGN_PARAGRAPH.CENTER, first_line_cm=0.0, left_cm=0.0,
                 space_before=0, space_after=0, line_spacing=1.0)
     _make_style(doc, "DG_Code", font=CODE_FONT, size=9,
@@ -453,9 +453,15 @@ class DocRenderer:
         self.doc = Document()
         self._setup_page()
         setup_styles(self.doc)
+        for key in ("DG_Caption", "DG_FigureCaption", "DG_ListingCaption"):
+            self.doc.styles[key].paragraph_format.line_spacing = 1.0
+        self.doc.styles["DG_Code"].paragraph_format.line_spacing = 1.5
+        self.doc.styles["DG_TOC"].paragraph_format.line_spacing = 1.5
+        self.doc.styles["DG_Code"].paragraph_format.widow_control = False
         self._headings: list[dict] = []
         self._blocks: list[Block] = []
         self.add_tokens = True
+        self.glossary = False
 
     def _setup_page(self) -> None:
         sec = self.doc.sections[0]
@@ -487,7 +493,7 @@ class DocRenderer:
         self._p("Направление подготовки 09.03.03 Прикладная информатика", size=14)
         self._p("Образовательная программа «Мобильные и сетевые технологии»", size=14)
         self._p("Дисциплина «Проектная документация»", size=14)
-        self._p("", space_before=70)
+        self._p("", space_before=55)
 
         if m.get("report"):
             self._p("ОТЧЁТ ПО ПРОЕКТУ", bold=True, size=18)
@@ -502,7 +508,7 @@ class DocRenderer:
             for line in m["title_lines"]:
                 self._p(line, bold=True, size=14)
 
-        self._p("", space_before=50)
+        self._p("", space_before=34)
         self._p("Разработали:", bold=True, size=14)
         for author in m["authors"]:
             self._p(author, size=14)
@@ -544,7 +550,7 @@ class DocRenderer:
         p = self.doc.add_paragraph(style="DG_ApprovalText")
         add_inline(p, f"Наименование: {m['full_title']}", base_size=14)
         p = self.doc.add_paragraph(style="DG_ApprovalText")
-        add_inline(p, "Редакция: 1.0 от 15.12.2026", base_size=14)
+        add_inline(p, f"Редакция: {m['revision']}", base_size=14)
 
         rows = [
             ("Разработали", "Фёдоров Даниил, ПроектДок 1.3"),
@@ -560,23 +566,26 @@ class DocRenderer:
         for idx, text in enumerate(("Роль", "Должность, ФИО", "Подпись", "Дата")):
             hdr[idx].text = ""
             p = hdr[idx].paragraphs[0]
+            table.rows[0].cells[idx].vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            p.paragraph_format.keep_with_next = True
             p.style = self.doc.styles["DG_TableHeader"]
             run = p.add_run(text)
-            _set_run_font(run, BODY_FONT, 10, True)
+            _set_run_font(run, BODY_FONT, 11, True)
         _set_repeat_table_header(table.rows[0])
         for role, person in rows:
             cells = table.add_row().cells
-            for idx, val in enumerate((role, person, "", "15.12.2026")):
+            for idx, val in enumerate((role, person, "", "")):
                 cells[idx].text = ""
                 p = cells[idx].paragraphs[0]
                 p.style = self.doc.styles["DG_TableText"]
                 run = p.add_run(val)
-                _set_run_font(run, BODY_FONT, 10)
-        self._set_table_widths(table, [2.8, 9.2, 2.3, 2.2])
+                _set_run_font(run, BODY_FONT, 11)
+        self._set_table_widths(table, [3.1, 8.0, 2.6, 2.8])
+        for row in table.rows[1:]:
+            row.height = Cm(1.0)
         p = self.doc.add_paragraph(style="DG_ApprovalText")
         p.paragraph_format.space_before = Pt(18)
-        add_inline(p, "Лист согласования оформлен в соответствии с требованиями "
-                      "ГОСТ 19.104-78 к титульной части программных документов.",
+        add_inline(p, "Подписи и даты проставляют при согласовании документа.",
                    base_size=12)
 
     def _set_table_widths(self, table, widths_cm: list[float]) -> None:
@@ -641,10 +650,10 @@ class DocRenderer:
         for para in annotation.strip().split("\n\n"):
             p = self.doc.add_paragraph(style="Normal")
             add_inline(p, para.strip(), base_size=14)
-        _page_break(self.doc)
 
     def render_toc(self, page_map: dict[int, int]) -> None:
-        self._p("СОДЕРЖАНИЕ", style="DG_Structural", bold=True, size=14)
+        toc = self._p("СОДЕРЖАНИЕ", style="DG_Structural", bold=True, size=14)
+        toc.paragraph_format.page_break_before = bool(self.meta.get("annotation"))
         for h in self._headings:
             p = self.doc.add_paragraph(style="DG_TOC")
             pf = p.paragraph_format
@@ -667,15 +676,17 @@ class DocRenderer:
     def _add_heading(self, blk: Block) -> None:
         text = blk.text
         level = blk.level
+        self.glossary = text in {"СПИСОК СОКРАЩЕНИЙ И УСЛОВНЫХ ОБОЗНАЧЕНИЙ",
+                                 "ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ"}
         m_app = re.match(r"^Приложение\s+([А-ЯA-Z0-9]+)\.\s*(.*)$", text)
         if m_app:
             letter, rest = m_app.group(1), m_app.group(2)
             # приложение начинается с новой страницы
-            if self._body_started:
-                _page_break(self.doc)
             self._body_started = True
             p = self.doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.page_break_before = True
+            p.paragraph_format.keep_with_next = True
             p.paragraph_format.first_line_indent = Cm(0)
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(0)
@@ -683,22 +694,22 @@ class DocRenderer:
             run = p.add_run(f"ПРИЛОЖЕНИЕ {letter}")
             _set_run_font(run, BODY_FONT, 14, False)
             p2 = self.doc.add_paragraph(style="DG_Structural")
-            run2 = p2.add_run(rest.upper())
+            run2 = p2.add_run(rest)
             _set_run_font(run2, BODY_FONT, 14, True)
             return
 
         if level == 1:
-            if self._body_started:
-                _page_break(self.doc)
             self._body_started = True
             plain = _plain_text(text)
             if plain.upper() in STRUCTURAL_TITLES or plain.isupper():
                 p = self.doc.add_paragraph(style="DG_Structural")
+                p.paragraph_format.page_break_before = True
                 self._maybe_token(p, blk.heading_index)
                 run = p.add_run(plain.upper())
                 _set_run_font(run, BODY_FONT, 14, True)
             else:
                 p = self.doc.add_paragraph(style="DG_SectionHeading")
+                p.paragraph_format.page_break_before = True
                 self._maybe_token(p, blk.heading_index)
                 add_inline(p, text, base_size=14, base_bold=True)
         elif level == 2:
@@ -710,17 +721,22 @@ class DocRenderer:
             self._body_started = True
             p = self.doc.add_paragraph(style="DG_SubsubsectionHeading")
             self._maybe_token(p, blk.heading_index)
-            add_inline(p, text, base_size=14, base_bold=True)
+            add_inline(p, text, base_size=14, base_bold=False)
         else:
             self._body_started = True
             p = self.doc.add_paragraph(style="DG_SubsubsectionHeading")
             self._maybe_token(p, blk.heading_index)
-            add_inline(p, text, base_size=14, base_bold=True)
+            add_inline(p, text, base_size=14, base_bold=False)
 
     def _add_paragraph(self, text: str) -> None:
         self._body_started = True
         p = self.doc.add_paragraph(style="Normal")
+        if self.glossary:
+            p.paragraph_format.first_line_indent = Cm(0)
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         add_inline(p, text, base_size=14)
+        if "листинг" in text.lower() and len(text) < 180:
+            p.paragraph_format.keep_with_next = True
 
     def _add_list(self, items: Iterable[str]) -> None:
         self._body_started = True
@@ -745,8 +761,10 @@ class DocRenderer:
         for idx in range(ncols):
             hdr[idx].text = ""
             p = hdr[idx].paragraphs[0]
+            table.rows[0].cells[idx].vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            p.paragraph_format.keep_with_next = True
             p.style = self.doc.styles["DG_TableHeader"]
-            add_inline(p, header[idx], base_size=10, base_bold=True)
+            add_inline(p, header[idx], base_size=11, base_bold=True)
         _set_repeat_table_header(table.rows[0])
         _prevent_row_split(table.rows[0])
         for row in rows:
@@ -757,7 +775,7 @@ class DocRenderer:
                 cells[idx].text = ""
                 p = cells[idx].paragraphs[0]
                 p.style = self.doc.styles["DG_TableText"]
-                add_inline(p, val, base_size=10)
+                add_inline(p, val, base_size=11)
         # ширины столбцов: минимальная ширина по самому длинному слову,
         # оставшееся место распределяется пропорционально объёму текста
         def longest_token(value: str) -> int:
@@ -782,6 +800,23 @@ class DocRenderer:
             weights = [max(1, x) for x in max_lens]
             total_weight = sum(weights) or 1
             widths = [m + extra * w / total_weight for m, w in zip(mins, weights)]
+        if header[0] == "ID" and ncols == 4:
+            if header[1] == "Сценарий":
+                widths = [1.25, 3.6, 5.85, 5.8]
+            elif "Пункт" in header[1]:
+                widths = [1.35, 2.45, 9.2, 3.5]
+            elif header[1] == "Требование":
+                widths = [1.45, 2.3, 6.25, 6.5]
+            else:
+                widths = [1.25, 3.65, 9.1, 2.5]
+        if header[0] == "Этап" and ncols == 5:
+            widths = [3.1, 4.1, 3.9, 2.4, 3.0]
+        if ncols == 6 and header[0] == "№":
+            widths = [0.7, 3.8, 3.1, 3.15, 2.45, 3.3]
+        if ncols == 5 and header[0] == "№" and header[1] == "Обозначение":
+            widths = [0.7, 3.2, 4.7, 4.0, 3.9]
+        if header == ["Метод", "Путь", "Назначение", "Доступ"]:
+            widths = [2.15, 6.25, 4.2, 3.9]
         self._set_table_widths(table, widths)
         # небольшой отступ после таблицы
         p = self.doc.add_paragraph(style="DG_TableText")
@@ -895,10 +930,10 @@ class DocRenderer:
 
 def docx_to_pdf(docx_path: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    profile = Path(tempfile.gettempdir()) / "lo_profile_aigrade_docs"
+    profile = out_dir.resolve() / "lo_profile_aigrade_docs"
     cmd = [
         "soffice", "--headless",
-        f"-env:UserInstallation=file://{profile}",
+        f"-env:UserInstallation={profile.as_uri()}",
         "--convert-to", "pdf",
         "--outdir", str(out_dir),
         str(docx_path),

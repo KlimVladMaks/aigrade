@@ -31,6 +31,7 @@ TEACHER = "к.п.н., доцент ФПИн Валитова Ю.О."
 
 DOCS = {
     "tz": {
+        "revision": "1.0 от 15.12.2026",
         "src": REPO_ROOT / "docs/02-tz.md",
         "out": Path("Приложения/AIGrade.ТЗ-2026.pdf"),
         "designation": "AIGrade.ТЗ-2026",
@@ -46,6 +47,7 @@ DOCS = {
         "annotation": None,
     },
     "pz": {
+        "revision": "2 от 05.12.2026",
         "src": REPO_ROOT / "docs/03-pz.md",
         "out": Path("Приложения/AIGrade.ПЗ-2026.pdf"),
         "designation": "AIGrade.ПЗ-2026",
@@ -61,6 +63,7 @@ DOCS = {
         "annotation": None,
     },
     "pmi": {
+        "revision": "1.0 от 25.10.2026",
         "src": REPO_ROOT / "docs/05-pmi.md",
         "out": Path("Приложения/AIGrade.ПМИ-2026.pdf"),
         "designation": "AIGrade.ПМИ-2026",
@@ -76,6 +79,7 @@ DOCS = {
         "annotation": None,
     },
     "rp2": {
+        "revision": "1.1 от 08.12.2026",
         "src": REPO_ROOT / "docs/06-rp2.md",
         "out": Path("Приложения/AIGrade.РП2-2026.pdf"),
         "designation": "AIGrade.РП2-2026",
@@ -96,6 +100,7 @@ DOCS = {
         ),
     },
     "code": {
+        "revision": "1.0 от 15.12.2026",
         "src": REPO_ROOT / "docs/04-code.md",
         "out": Path("Приложения/AIGrade.Код-2026.pdf"),
         "designation": "AIGrade.Код-2026",
