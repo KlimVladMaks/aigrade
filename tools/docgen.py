@@ -32,6 +32,14 @@ from docx.shared import Cm, Pt, RGBColor
 BODY_FONT = "Times New Roman"
 CODE_FONT = "Courier New"
 TEXT_WIDTH_CM = 16.5
+CAPTION_GAP_PT = 8
+
+SOURCE_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\s+)?"
+    r"(?:СПИСОК\s+ИСПОЛЬЗОВАННЫХ\s+ИСТОЧНИКОВ|"
+    r"ИСТОЧНИКИ,\s+ИСПОЛЬЗОВАННЫЕ\s+ПРИ\s+РАЗРАБОТКЕ)$",
+    re.IGNORECASE,
+)
 
 STRUCTURAL_TITLES = {
     "ВВЕДЕНИЕ",
@@ -194,16 +202,21 @@ def setup_styles(doc) -> None:
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 keep_with_next=True, outline_level=0)
     _make_style(doc, "DG_Caption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                first_line_cm=0.0, left_cm=0.0, space_before=0,
+                space_after=CAPTION_GAP_PT,
                 keep_with_next=True)
     _make_style(doc, "DG_FigureCaption", size=14, alignment=WD_ALIGN_PARAGRAPH.CENTER,
-                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                first_line_cm=0.0, left_cm=0.0, space_before=0,
+                space_after=CAPTION_GAP_PT,
                 keep_with_next=False)
     _make_style(doc, "DG_ListingCaption", size=14, alignment=WD_ALIGN_PARAGRAPH.LEFT,
-                first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
+                first_line_cm=0.0, left_cm=0.0, space_before=0,
+                space_after=CAPTION_GAP_PT,
                 keep_with_next=True)
     _make_style(doc, "DG_List", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
                 first_line_cm=1.25, left_cm=0.0, space_before=0, space_after=0)
+    _make_style(doc, "DG_Source", alignment=WD_ALIGN_PARAGRAPH.JUSTIFY,
+                first_line_cm=-1.25, left_cm=1.25, space_before=0, space_after=0)
     _make_style(doc, "DG_TableText", size=11, alignment=WD_ALIGN_PARAGRAPH.LEFT,
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 line_spacing=1.0)
@@ -462,6 +475,7 @@ class DocRenderer:
         self._blocks: list[Block] = []
         self.add_tokens = True
         self.glossary = False
+        self.sources = False
 
     def _setup_page(self) -> None:
         sec = self.doc.sections[0]
@@ -676,6 +690,7 @@ class DocRenderer:
     def _add_heading(self, blk: Block) -> None:
         text = blk.text
         level = blk.level
+        self.sources = bool(SOURCE_HEADING_RE.match(_plain_text(text).strip()))
         self.glossary = text in {"СПИСОК СОКРАЩЕНИЙ И УСЛОВНЫХ ОБОЗНАЧЕНИЙ",
                                  "ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ"}
         m_app = re.match(r"^Приложение\s+([А-ЯA-Z0-9]+)\.\s*(.*)$", text)
@@ -740,6 +755,24 @@ class DocRenderer:
 
     def _add_list(self, items: Iterable[str]) -> None:
         self._body_started = True
+        items = list(items)
+        source_items = []
+        if self.sources:
+            for item in items:
+                m = re.match(r"^(\d+)\)\s+(.*)$", item, flags=re.S)
+                if not m:
+                    source_items = []
+                    break
+                source_items.append(m)
+        if source_items:
+            for m in source_items:
+                p = self.doc.add_paragraph(style="DG_Source")
+                p.paragraph_format.tab_stops.add_tab_stop(
+                    Cm(1.25), WD_TAB_ALIGNMENT.LEFT, WD_TAB_LEADER.SPACES)
+                run = p.add_run(f"{m.group(1)}.\t")
+                _set_run_font(run, BODY_FONT, 14)
+                add_inline(p, m.group(2), base_size=14)
+            return
         for item in items:
             p = self.doc.add_paragraph(style="DG_List")
             add_inline(p, item, base_size=14)
@@ -851,6 +884,7 @@ class DocRenderer:
         if caption:
             p = self.doc.add_paragraph(style="DG_ListingCaption")
             add_inline(p, caption, base_size=14)
+        last_p = None
         for idx, line in enumerate(lines, start=1):
             if line == "":
                 line = " "
@@ -858,6 +892,9 @@ class DocRenderer:
             p = self.doc.add_paragraph(style="DG_Code")
             run = p.add_run(text.expandtabs(4))
             _set_run_font(run, CODE_FONT, 9)
+            last_p = p
+        if last_p is not None:
+            last_p.paragraph_format.space_after = Pt(CAPTION_GAP_PT)
 
     def render_body(self, page_map: dict[int, int]) -> None:
         self._body_started = False
