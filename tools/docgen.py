@@ -782,7 +782,8 @@ class DocRenderer:
         p = self.doc.add_paragraph(style="DG_Caption")
         add_inline(p, caption, base_size=14)
 
-    def _add_table(self, header: list[str], rows: list[list[str]], caption: str | None) -> None:
+    def _add_table(self, header: list[str], rows: list[list[str]],
+                   caption: str | None, trailing_gap: bool = True) -> None:
         self._body_started = True
         if caption:
             self._add_caption(caption)
@@ -851,9 +852,12 @@ class DocRenderer:
         if header == ["Метод", "Путь", "Назначение", "Доступ"]:
             widths = [2.15, 6.25, 4.2, 3.9]
         self._set_table_widths(table, widths)
-        # небольшой отступ после таблицы
-        p = self.doc.add_paragraph(style="DG_TableText")
-        p.paragraph_format.space_after = Pt(0)
+        # Небольшой отступ после таблицы. Если следующий блок — заголовок
+        # раздела с принудительным разрывом страницы, пустой абзац не нужен:
+        # на границе страницы он может уехать на отдельную пустую страницу.
+        if trailing_gap:
+            p = self.doc.add_paragraph(style="DG_TableText")
+            p.paragraph_format.space_after = Pt(0)
 
     def _add_image(self, path: Path, caption: str) -> None:
         self._body_started = True
@@ -898,7 +902,7 @@ class DocRenderer:
 
     def render_body(self, page_map: dict[int, int]) -> None:
         self._body_started = False
-        for blk in self._blocks:
+        for idx, blk in enumerate(self._blocks):
             if blk.kind == "heading":
                 self._add_heading(blk)
             elif blk.kind == "paragraph":
@@ -906,7 +910,13 @@ class DocRenderer:
             elif blk.kind == "list":
                 self._add_list(blk.items)
             elif blk.kind == "table":
-                self._add_table(blk.header, blk.rows, blk.caption)
+                next_starts_page = (
+                    idx + 1 < len(self._blocks)
+                    and self._blocks[idx + 1].kind == "heading"
+                    and self._blocks[idx + 1].level == 1
+                )
+                self._add_table(blk.header, blk.rows, blk.caption,
+                                trailing_gap=not next_starts_page)
             elif blk.kind == "image":
                 self._add_image(blk.path, blk.caption)
             elif blk.kind == "code":
