@@ -205,6 +205,11 @@ def setup_styles(doc) -> None:
                 first_line_cm=0.0, left_cm=0.0, space_before=0,
                 space_after=CAPTION_GAP_PT,
                 keep_with_next=True)
+    _make_style(doc, "DG_ContinuationCaption", size=14,
+                alignment=WD_ALIGN_PARAGRAPH.RIGHT,
+                first_line_cm=0.0, left_cm=0.0, space_before=0,
+                space_after=CAPTION_GAP_PT,
+                keep_with_next=True)
     _make_style(doc, "DG_FigureCaption", size=14, alignment=WD_ALIGN_PARAGRAPH.CENTER,
                 first_line_cm=0.0, left_cm=0.0, space_before=0,
                 space_after=CAPTION_GAP_PT,
@@ -221,6 +226,9 @@ def setup_styles(doc) -> None:
                 first_line_cm=0.0, left_cm=0.0, space_before=0, space_after=0,
                 line_spacing=1.0)
     _make_style(doc, "DG_TableHeader", size=11, bold=True,
+                alignment=WD_ALIGN_PARAGRAPH.CENTER, first_line_cm=0.0, left_cm=0.0,
+                space_before=0, space_after=0, line_spacing=1.0)
+    _make_style(doc, "DG_TableNumber", size=11,
                 alignment=WD_ALIGN_PARAGRAPH.CENTER, first_line_cm=0.0, left_cm=0.0,
                 space_before=0, space_after=0, line_spacing=1.0)
     _make_style(doc, "DG_Code", font=CODE_FONT, size=9,
@@ -293,6 +301,30 @@ def _plain_text(text: str) -> str:
     text = text.replace("**", "")
     return text.strip()
 
+
+def _table_number(caption: str | None) -> str | None:
+    """Возвращает номер таблицы из подписи «Таблица N – ...»."""
+    if not caption:
+        return None
+    m = re.match(r"^Таблица\s+([^\s–—-]+)\s*[–—-]", caption.strip())
+    return m.group(1) if m else None
+
+
+def _first_word(text: str) -> str:
+    plain = _plain_text(text).strip()
+    return plain.split()[0].casefold() if plain.split() else ""
+
+
+def _contains_token(text: str, token: str) -> bool:
+    if not token:
+        return False
+    return re.search(r"(?<!\w)" + re.escape(token) + r"(?!\w)", text) is not None
+
+
+def _row_key(row: list[str]) -> tuple[str, ...]:
+    """Ключ строки по первым словам двух первых непустых ячеек."""
+    cells = [cell for cell in row if cell.strip()]
+    return tuple(_first_word(cell) for cell in cells[:2])
 
 
 def _add_heading_token(paragraph, idx: int) -> None:
@@ -466,7 +498,8 @@ class DocRenderer:
         self.doc = Document()
         self._setup_page()
         setup_styles(self.doc)
-        for key in ("DG_Caption", "DG_FigureCaption", "DG_ListingCaption"):
+        for key in ("DG_Caption", "DG_ContinuationCaption",
+                    "DG_FigureCaption", "DG_ListingCaption"):
             self.doc.styles[key].paragraph_format.line_spacing = 1.0
         self.doc.styles["DG_Code"].paragraph_format.line_spacing = 1.5
         self.doc.styles["DG_TOC"].paragraph_format.line_spacing = 1.5
@@ -476,6 +509,8 @@ class DocRenderer:
         self.add_tokens = True
         self.glossary = False
         self.sources = False
+        self._table_splits: dict[int, list[int]] = {}
+        self._table_specs: list[dict] = []
 
     def _setup_page(self) -> None:
         sec = self.doc.sections[0]
@@ -653,6 +688,15 @@ class DocRenderer:
                     "plain": _plain_text(blk.text),
                 })
                 heading_index += 1
+            elif blk.kind == "table":
+                blk.table_index = len(self._table_specs)
+                self._table_specs.append({
+                    "index": blk.table_index,
+                    "caption": blk.caption,
+                    "number": _table_number(blk.caption),
+                    "header": blk.header,
+                    "rows": blk.rows,
+                })
 
     # -- аннотация / содержание ---------------------------------------------
 
@@ -782,34 +826,9 @@ class DocRenderer:
         p = self.doc.add_paragraph(style="DG_Caption")
         add_inline(p, caption, base_size=14)
 
-    def _add_table(self, header: list[str], rows: list[list[str]],
-                   caption: str | None, trailing_gap: bool = True) -> None:
-        self._body_started = True
-        if caption:
-            self._add_caption(caption)
+    def _table_widths(self, header: list[str],
+                      rows: list[list[str]]) -> list[float]:
         ncols = len(header)
-        table = self.doc.add_table(rows=1, cols=ncols)
-        table.style = "Table Grid"
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        hdr = table.rows[0].cells
-        for idx in range(ncols):
-            hdr[idx].text = ""
-            p = hdr[idx].paragraphs[0]
-            table.rows[0].cells[idx].vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            p.paragraph_format.keep_with_next = True
-            p.style = self.doc.styles["DG_TableHeader"]
-            add_inline(p, header[idx], base_size=11, base_bold=True)
-        _set_repeat_table_header(table.rows[0])
-        _prevent_row_split(table.rows[0])
-        for row in rows:
-            cells = table.add_row().cells
-            _prevent_row_split(table.rows[-1])
-            for idx in range(ncols):
-                val = row[idx] if idx < len(row) else ""
-                cells[idx].text = ""
-                p = cells[idx].paragraphs[0]
-                p.style = self.doc.styles["DG_TableText"]
-                add_inline(p, val, base_size=11)
         # ширины столбцов: минимальная ширина по самому длинному слову,
         # оставшееся место распределяется пропорционально объёму текста
         def longest_token(value: str) -> int:
@@ -851,7 +870,85 @@ class DocRenderer:
             widths = [0.7, 3.2, 4.7, 4.0, 3.9]
         if header == ["Метод", "Путь", "Назначение", "Доступ"]:
             widths = [2.15, 6.25, 4.2, 3.9]
+        return widths
+
+    def _add_table_part(self, header: list[str] | None,
+                        rows: list[list[str]], widths: list[float], *,
+                        numeric_scale: bool, repeat_header: bool) -> None:
+        ncols = len(widths)
+        table = self.doc.add_table(rows=0, cols=ncols)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        if header is not None:
+            row = table.add_row()
+            for idx in range(ncols):
+                cell = row.cells[idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                p = cell.paragraphs[0]
+                p.paragraph_format.keep_with_next = True
+                p.style = self.doc.styles["DG_TableHeader"]
+                add_inline(p, header[idx], base_size=11, base_bold=True)
+            _prevent_row_split(row)
+            if repeat_header:
+                _set_repeat_table_header(row)
+
+        if numeric_scale:
+            row = table.add_row()
+            for idx in range(ncols):
+                cell = row.cells[idx]
+                cell.text = ""
+                cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                p = cell.paragraphs[0]
+                p.paragraph_format.keep_with_next = True
+                p.style = self.doc.styles["DG_TableNumber"]
+                add_inline(p, str(idx + 1), base_size=11)
+            _prevent_row_split(row)
+            if repeat_header:
+                _set_repeat_table_header(row)
+
+        for row_data in rows:
+            row = table.add_row()
+            _prevent_row_split(row)
+            for idx in range(ncols):
+                val = row_data[idx] if idx < len(row_data) else ""
+                cell = row.cells[idx]
+                cell.text = ""
+                p = cell.paragraphs[0]
+                p.style = self.doc.styles["DG_TableText"]
+                add_inline(p, val, base_size=11)
         self._set_table_widths(table, widths)
+
+    def _add_continuation_caption(self, number: str) -> None:
+        p = self.doc.add_paragraph(style="DG_ContinuationCaption")
+        add_inline(p, f"Продолжение таблицы {number}", base_size=14)
+
+    def _add_table(self, header: list[str], rows: list[list[str]],
+                   caption: str | None, trailing_gap: bool = True,
+                   splits: list[int] | None = None) -> None:
+        self._body_started = True
+        if caption:
+            self._add_caption(caption)
+        widths = self._table_widths(header, rows)
+        valid_splits = sorted({
+            split for split in (splits or [])
+            if 0 < split < len(rows)
+        })
+        number = _table_number(caption)
+        if not valid_splits or not number:
+            self._add_table_part(header, rows, widths, numeric_scale=False,
+                                 repeat_header=True)
+        else:
+            first_end = valid_splits[0]
+            self._add_table_part(header, rows[:first_end], widths,
+                                 numeric_scale=True, repeat_header=True)
+            for idx, start in enumerate(valid_splits):
+                end = (valid_splits[idx + 1]
+                       if idx + 1 < len(valid_splits) else len(rows))
+                self._add_continuation_caption(number)
+                self._add_table_part(None, rows[start:end], widths,
+                                     numeric_scale=True, repeat_header=True)
         # Небольшой отступ после таблицы. Если следующий блок — заголовок
         # раздела с принудительным разрывом страницы, пустой абзац не нужен:
         # на границе страницы он может уехать на отдельную пустую страницу.
@@ -916,7 +1013,8 @@ class DocRenderer:
                     and self._blocks[idx + 1].level == 1
                 )
                 self._add_table(blk.header, blk.rows, blk.caption,
-                                trailing_gap=not next_starts_page)
+                                trailing_gap=not next_starts_page,
+                                splits=self._table_splits.get(blk.table_index))
             elif blk.kind == "image":
                 self._add_image(blk.path, blk.caption)
             elif blk.kind == "code":
@@ -949,8 +1047,10 @@ class DocRenderer:
         _set_run_font(run, BODY_FONT, 1, color=RGBColor(0xFF, 0xFF, 0xFF))
 
     def build(self, page_map: dict[int, int], output_path: Path,
-              add_tokens: bool = True) -> None:
+              add_tokens: bool = True,
+              table_splits: dict[int, list[int]] | None = None) -> None:
         self.add_tokens = add_tokens
+        self._table_splits = table_splits or {}
         self.render_title_page()
         if not self.meta.get("report"):
             if self.meta.get("approval", True):
@@ -994,9 +1094,13 @@ def docx_to_pdf(docx_path: Path, out_dir: Path) -> Path:
     return pdf_path
 
 
-def pdf_pages_text(pdf_path: Path) -> list[str]:
+def pdf_pages_text(pdf_path: Path, layout: bool = False) -> list[str]:
+    cmd = ["pdftotext"]
+    if layout:
+        cmd.append("-layout")
+    cmd += ["-enc", "UTF-8", str(pdf_path), "-"]
     res = subprocess.run(
-        ["pdftotext", "-enc", "UTF-8", str(pdf_path), "-"],
+        cmd,
         capture_output=True, text=True, timeout=120,
     )
     if res.returncode != 0:
@@ -1030,7 +1134,124 @@ def detect_heading_pages(pdf_path: Path, headings: list[dict]) -> dict[int, int]
         page_map[h["index"]] = found + 1
     return page_map
 
+
+def _is_numeric_scale_line(line: str, ncols: int) -> bool:
+    tokens = _norm(line).split()
+    return tokens == [str(idx) for idx in range(1, ncols + 1)]
+
+
+def _find_first_row_index(lines: list[str], rows: list[list[str]],
+                          ncols: int) -> int | None:
+    keys = [_row_key(row) for row in rows]
+    start = 0
+    for idx, line in enumerate(lines):
+        if _is_numeric_scale_line(line, ncols):
+            start = idx + 1
+            break
+    for line in lines[start:]:
+        nl = _norm(line)
+        if not nl or nl.startswith("продолжение таблицы"):
+            continue
+        for row_idx, key in enumerate(keys):
+            if all(_contains_token(nl, token) for token in key):
+                return row_idx
+    return None
+
+
+def _caption_matches_line(line: str, caption: str) -> bool:
+    nl = _norm(line)
+    if not nl.startswith("таблица "):
+        return False
+    cap = _norm(caption)
+    return cap.startswith(nl) or nl.startswith(cap)
+
+
+def _starts_with_header(lines: list[str], header: list[str]) -> bool:
+    top = [line for line in lines if line.strip()][:5]
+    if not top:
+        return False
+    if _norm(top[0]).startswith(("таблица ", "продолжение таблицы")):
+        return False
+    text = _norm(" ".join(top))
+    return all(_contains_token(text, _first_word(cell))
+               for cell in header if _first_word(cell))
+
+
+def _starts_with_numeric_scale(lines: list[str], ncols: int) -> bool:
+    top = [line for line in lines if line.strip()][:2]
+    return any(_is_numeric_scale_line(line, ncols) for line in top)
+
+
+def detect_table_splits(pdf_path: Path,
+                        table_specs: list[dict]) -> dict[int, list[int]]:
+    """Определяет, с какой строки таблица продолжается на новой странице."""
+    pages = pdf_pages_text(pdf_path, layout=True)
+    by_number = {
+        spec["number"]: spec
+        for spec in table_specs if spec.get("number")
+    }
+    current_table: int | None = None
+    splits: dict[int, set[int]] = {}
+
+    for page in pages:
+        lines = page.splitlines()
+        nonempty = [line for line in lines if line.strip()]
+        if not nonempty:
+            continue
+        first_nonempty = next(idx for idx, line in enumerate(lines) if line.strip())
+
+        events: list[tuple[int, str, int]] = []
+        for line_idx, line in enumerate(lines):
+            m = re.match(r"^продолжение таблицы ([^\s]+)$", _norm(line))
+            if m and m.group(1) in by_number:
+                events.append((line_idx, "continuation",
+                               by_number[m.group(1)]["index"]))
+                continue
+            for spec in table_specs:
+                if spec.get("caption") and _caption_matches_line(line, spec["caption"]):
+                    events.append((line_idx, "caption", spec["index"]))
+                    break
+
+        top_is_event = any(line_idx == first_nonempty
+                           for line_idx, _, _ in events)
+        if current_table is not None and not top_is_event:
+            spec = table_specs[current_table]
+            ncols = len(spec["header"])
+            if (_starts_with_header(lines, spec["header"])
+                    or _starts_with_numeric_scale(lines, ncols)):
+                row_idx = _find_first_row_index(lines, spec["rows"], ncols)
+                if row_idx is not None and 0 < row_idx < len(spec["rows"]):
+                    splits.setdefault(current_table, set()).add(row_idx)
+
+        for line_idx, kind, table_idx in events:
+            current_table = table_idx
+            if kind != "continuation":
+                continue
+            spec = table_specs[table_idx]
+            ncols = len(spec["header"])
+            row_idx = _find_first_row_index(lines, spec["rows"], ncols)
+            if row_idx is None or not (0 < row_idx < len(spec["rows"])):
+                continue
+            # Если предыдущая строка осталась на этой же странице, разрыв
+            # искусственный (например, из-за устаревшего разбиения).
+            if row_idx > 0:
+                prev_key = _row_key(spec["rows"][row_idx - 1])
+                same_page = any(
+                    all(_contains_token(_norm(line), token)
+                        for token in prev_key)
+                    for line in lines[:line_idx]
+                )
+                if same_page:
+                    continue
+            splits.setdefault(table_idx, set()).add(row_idx)
+
+    return {
+        table_idx: sorted(row_indices)
+        for table_idx, row_indices in sorted(splits.items())
+    }
+
+
 def convert_and_read_pages(docx_path: Path, headings: list[dict],
-                           tmp_dir: Path) -> dict[int, int]:
+                           tmp_dir: Path) -> tuple[dict[int, int], Path]:
     pdf_path = docx_to_pdf(docx_path, tmp_dir)
-    return detect_heading_pages(pdf_path, headings)
+    return detect_heading_pages(pdf_path, headings), pdf_path

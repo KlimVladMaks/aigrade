@@ -19,8 +19,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from docgen import (DocRenderer, convert_and_read_pages, docx_to_pdf,  # noqa: E402
-                    pdf_pages_text)
+from docgen import (DocRenderer, convert_and_read_pages,  # noqa: E402
+                    detect_table_splits, docx_to_pdf, pdf_pages_text)
 
 AUTHORS = [
     "Фёдоров Даниил, ПроектДок 1.3",
@@ -149,27 +149,37 @@ def build_one(key: str, out_dir: Path, docx_dir: Path | None) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     page_map: dict[int, int] = {}
-    for attempt in range(1, 5):
+    table_splits: dict[int, list[int]] = {}
+    for attempt in range(1, 9):
         renderer = DocRenderer(meta, src, REPO_ROOT)
         renderer.prepare()
         tmp_docx = tmp / f"{key}.docx"
-        renderer.build(page_map, tmp_docx, add_tokens=True)
-        detected = convert_and_read_pages(tmp_docx, renderer._headings, tmp)
-        if detected == page_map:
+        renderer.build(page_map, tmp_docx, add_tokens=True,
+                       table_splits=table_splits)
+        detected, token_pdf = convert_and_read_pages(
+            tmp_docx, renderer._headings, tmp)
+        detected_splits = detect_table_splits(token_pdf, renderer._table_specs)
+        if detected == page_map and detected_splits == table_splits:
             # финальная сборка — без служебных маркеров заголовков
             final_renderer = DocRenderer(meta, src, REPO_ROOT)
             final_renderer.prepare()
             final_docx = tmp / f"{key}_final.docx"
-            final_renderer.build(page_map, final_docx, add_tokens=False)
+            final_renderer.build(page_map, final_docx, add_tokens=False,
+                                 table_splits=table_splits)
             final_pdf = docx_to_pdf(final_docx, tmp)
             # страниц должно быть столько же, сколько в прогоне с маркерами
-            token_pdf = tmp / f"{key}.pdf"
             n_final = len(pdf_pages_text(final_pdf))
             n_token = len(pdf_pages_text(token_pdf))
             if n_final != n_token:
                 raise RuntimeError(
                     f"[{key}] число страниц изменилось после удаления маркеров: "
                     f"{n_token} -> {n_final}")
+            final_splits = detect_table_splits(
+                final_pdf, final_renderer._table_specs)
+            if final_splits != table_splits:
+                raise RuntimeError(
+                    f"[{key}] разбиение таблиц изменилось после удаления "
+                    f"маркеров: {table_splits} -> {final_splits}")
             output_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(final_pdf, output_path)
             if docx_dir is not None:
@@ -181,8 +191,11 @@ def build_one(key: str, out_dir: Path, docx_dir: Path | None) -> None:
                   f"{len(final_renderer._headings)} -> {output_path}")
             break
         page_map = detected
+        table_splits = detected_splits
     else:
-        raise RuntimeError(f"Не удалось стабилизировать содержание для {key}")
+        raise RuntimeError(
+            f"Не удалось стабилизировать содержание и разбиение таблиц "
+            f"для {key}")
     shutil.rmtree(tmp, ignore_errors=True)
 
 
